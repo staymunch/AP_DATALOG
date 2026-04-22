@@ -1,0 +1,1261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=1280" />
+<title>Accessport Datalog Viewer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #0a0a0a;
+    --bg-1: #101010;
+    --bg-2: #161616;
+    --bg-3: #1c1c1c;
+    --line: #222;
+    --line-2: #2a2a2a;
+    --text: #e8e8e8;
+    --text-dim: #8a8a8a;
+    --text-faint: #555;
+    --red: #cc0000;
+    --red-bright: #ff2a2a;
+    --amber: #f0a800;
+    --cyan: #22d3ee;
+    --white-ch: #ffffff;
+    --warn: #ff3b30;
+    --grid: #1f1f1f;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Inter', system-ui, sans-serif;
+    font-size: 13px;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+  .mono { font-family: 'JetBrains Mono', ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+  body {
+    min-height: 100vh;
+    background-image:
+      linear-gradient(to right, rgba(255,255,255,0.015) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(255,255,255,0.015) 1px, transparent 1px);
+    background-size: 40px 40px;
+  }
+  #app { max-width: 1600px; margin: 0 auto; padding: 16px 20px 40px; }
+  button { font-family: inherit; }
+</style>
+
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+</head>
+<body>
+<div id="app"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useMemo, useRef, useCallback } = React;
+
+/* ---------------------------------------------------------
+   Sample data generator — MK7.5-ish pull, ~30s, 20Hz
+   Channels: Time (sec), RPM, Boost (psi), AFR, Timing (deg), Throttle (%), Gear
+   --------------------------------------------------------- */
+function generateSample() {
+  const hz = 20;
+  const duration = 30;
+  const n = hz * duration;
+  const rows = [];
+  // Phases: 0-4s idle cruise, 4-7 rolling, 7-22 WOT pull w/ shifts, 22-26 off-throttle decel, 26-30 cruise
+  for (let i = 0; i < n; i++) {
+    const t = +(i / hz).toFixed(2);
+    let rpm, boost, afr, timing, tps, gear;
+
+    if (t < 4) {
+      // idle / cruise
+      rpm = 1600 + Math.sin(t * 2) * 40 + rand(-20, 20);
+      boost = -8 + rand(-0.3, 0.3);
+      afr = 14.7 + rand(-0.1, 0.1);
+      timing = 18 + rand(-0.5, 0.5);
+      tps = 6 + rand(-1, 1);
+      gear = 3;
+    } else if (t < 6.5) {
+      // transition, rolling into it
+      const k = (t - 4) / 2.5;
+      rpm = 1600 + k * 900 + rand(-30, 30);
+      boost = -8 + k * 10 + rand(-0.4, 0.4);
+      afr = 14.7 - k * 2 + rand(-0.1, 0.1);
+      timing = 18 - k * 6 + rand(-0.3, 0.3);
+      tps = 6 + k * 50;
+      gear = 3;
+    } else if (t < 22) {
+      // WOT pull with gear shifts at 12s (3->4) and 17.5s (4->5)
+      const local = t - 6.5; // 0..15.5
+      // Multi-segment simulating shifts
+      let segRpm, segBoost, segTiming, segAFR, segGear;
+      if (t < 12) {
+        // 3rd gear top
+        const k = (t - 6.5) / 5.5;
+        segRpm = 2500 + k * 4500;
+        segGear = 3;
+        segBoost = 22 + Math.sin(k * 2) * 1.2 + (k > 0.7 ? -(k - 0.7) * 3 : 0);
+        segTiming = 12 - k * 2;
+        segAFR = 11.3 + rand(-0.08, 0.08);
+      } else if (t < 12.5) {
+        // shift 3->4 — boost dumps, throttle lift
+        const k = (t - 12) / 0.5;
+        segRpm = 7000 - k * 2600;
+        segGear = 3;
+        segBoost = 20 - k * 28;
+        segTiming = 10 + k * 5;
+        segAFR = 13.0 + k * 1.5;
+      } else if (t < 17.5) {
+        // 4th gear
+        const k = (t - 12.5) / 5;
+        segRpm = 4400 + k * 2600;
+        segGear = 4;
+        segBoost = 20 + k * 3 + Math.sin(k * 3) * 0.8;
+        segTiming = 11 - k * 1.5;
+        segAFR = 11.4 + rand(-0.08, 0.08);
+        // A timing pull event at ~14.5s (knock)
+        if (t > 14.3 && t < 14.9) {
+          const kk = (t - 14.3) / 0.6;
+          segTiming -= Math.sin(kk * Math.PI) * 5.5;
+        }
+      } else if (t < 18) {
+        // shift 4->5
+        const k = (t - 17.5) / 0.5;
+        segRpm = 7000 - k * 2400;
+        segGear = 4;
+        segBoost = 22 - k * 30;
+        segTiming = 9.5 + k * 6;
+        segAFR = 13.2 + k * 1.3;
+      } else {
+        // 5th gear
+        const k = (t - 18) / 4;
+        segRpm = 4600 + k * 2400;
+        segGear = 5;
+        segBoost = 19 + k * 1.5 + Math.sin(k * 2) * 0.7;
+        segTiming = 10 - k * 0.8;
+        segAFR = 11.5 + rand(-0.08, 0.08);
+      }
+      rpm = segRpm + rand(-40, 40);
+      boost = segBoost + rand(-0.3, 0.3);
+      timing = segTiming + rand(-0.2, 0.2);
+      afr = segAFR;
+      tps = t < 12 || (t > 12.5 && t < 17.5) || t > 18 ? 100 : (t < 12.3 || (t > 17.5 && t < 17.8) ? 12 : 100);
+      gear = segGear;
+    } else if (t < 26) {
+      // decel, off-throttle
+      const k = (t - 22) / 4;
+      rpm = 7000 - k * 3500;
+      boost = -5 - k * 6 + rand(-0.3, 0.3);
+      afr = 18 + k * 2 + rand(-0.2, 0.2); // DFCO lean
+      timing = 15 + k * 5;
+      tps = 2 + rand(-1, 1);
+      gear = 5;
+    } else {
+      // cruise
+      rpm = 2500 + Math.sin(t * 1.5) * 80 + rand(-20, 20);
+      boost = -4 + rand(-0.4, 0.4);
+      afr = 14.7 + rand(-0.15, 0.15);
+      timing = 22 + rand(-0.6, 0.6);
+      tps = 18 + rand(-1.5, 1.5);
+      gear = 5;
+    }
+
+    rows.push({
+      time: t,
+      rpm: Math.round(rpm),
+      boost: round(boost, 2),
+      afr: round(afr, 2),
+      timing: round(timing, 2),
+      tps: round(clamp(tps, 0, 100), 1),
+      gear: gear
+    });
+  }
+  return rows;
+
+  function rand(a,b){ return a + Math.random()*(b-a); }
+  function round(v,d){ const m = Math.pow(10,d); return Math.round(v*m)/m; }
+  function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+}
+
+function toCSV(rows) {
+  const headers = ['Time (sec)','RPM (RPM)','Boost Pressure (psi)','AFR (AFR)','Ignition Timing (deg)','Accel Pedal Pos (%)','Gear (gear)'];
+  const lines = [headers.join(',')];
+  rows.forEach(r => {
+    lines.push([r.time, r.rpm, r.boost, r.afr, r.timing, r.tps, r.gear].join(','));
+  });
+  return lines.join('\n');
+}
+
+/* ---------------------------------------------------------
+   CSV parser — handles COBB Accessport format
+   --------------------------------------------------------- */
+function parseCSV(text) {
+  // strip BOM
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  const allLines = text.split(/\r?\n/);
+  const lines = allLines.filter(l => l.trim().length > 0);
+  if (!lines.length) return { rows: [], columns: [], error: 'Empty file' };
+
+  // COBB Accessport logs often have metadata preamble lines before the real header.
+  // Scan up to first 20 lines for a header row containing channel-name-ish words.
+  let headerIdx = -1;
+  for (let i = 0; i < Math.min(20, lines.length); i++) {
+    const l = lines[i].toLowerCase();
+    const hits = (l.includes('time') ? 1 : 0) + (l.includes('rpm') ? 1 : 0)
+               + (l.includes('boost') ? 1 : 0) + (l.includes('afr') || l.includes('lambda') ? 1 : 0)
+               + (l.includes('timing') || l.includes('ignition') ? 1 : 0)
+               + (l.includes('throttle') || l.includes('pedal') || l.includes('tps') ? 1 : 0);
+    if (hits >= 2) { headerIdx = i; break; }
+  }
+  if (headerIdx < 0) {
+    return { rows: [], columns: [], error: 'Could not find a header row (looking for Time/RPM/Boost/AFR/Timing/Throttle columns)' };
+  }
+
+  const splitCSV = (s) => {
+    // simple quote-aware split
+    const out = []; let cur = ''; let inQ = false;
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (c === '"') { inQ = !inQ; continue; }
+      if (c === ',' && !inQ) { out.push(cur); cur = ''; continue; }
+      cur += c;
+    }
+    out.push(cur);
+    return out.map(x => x.trim());
+  };
+
+  const headers = splitCSV(lines[headerIdx]);
+  const dataLines = lines.slice(headerIdx + 1);
+
+  const channelMap = {
+    time: findCol(headers, ['time (sec)','time (s)','time (ms)','time']),
+    rpm: findCol(headers, ['engine speed','rpm']),
+    boost: findCol(headers, ['boost pressure','manifold relative','manifold abs','boost (psi)','boost']),
+    afr: findCol(headers, ['afr','air/fuel','air fuel','lambda','wideband']),
+    timing: findCol(headers, ['ignition timing','ign timing','timing advance','ignition advance','timing']),
+    tps: findCol(headers, ['accel pedal pos','accelerator pedal','pedal pos','throttle pos','throttle','tps']),
+    gear: findCol(headers, ['gear'])
+  };
+
+  const required = ['time','boost','afr','timing','tps'];
+  const missing = required.filter(k => channelMap[k] < 0);
+  if (channelMap.time < 0) {
+    return { rows: [], columns: headers, error: 'No "Time" column found. Detected: ' + headers.slice(0, 6).join(', ') + (headers.length > 6 ? '…' : '') };
+  }
+
+  // detect ms-valued time by the header
+  const timeHeader = (headers[channelMap.time] || '').toLowerCase();
+  const timeIsMs = timeHeader.includes('(ms)') || timeHeader.includes('millisecond');
+
+  const rows = [];
+  for (const line of dataLines) {
+    const cells = splitCSV(line);
+    const t = num(cells[channelMap.time]);
+    if (isNaN(t)) continue;
+    rows.push({
+      time: timeIsMs ? t / 1000 : t,
+      rpm: channelMap.rpm >= 0 ? num(cells[channelMap.rpm]) : NaN,
+      boost: channelMap.boost >= 0 ? num(cells[channelMap.boost]) : NaN,
+      afr: channelMap.afr >= 0 ? num(cells[channelMap.afr]) : NaN,
+      timing: channelMap.timing >= 0 ? num(cells[channelMap.timing]) : NaN,
+      tps: channelMap.tps >= 0 ? num(cells[channelMap.tps]) : NaN,
+      gear: channelMap.gear >= 0 ? num(cells[channelMap.gear]) : NaN
+    });
+  }
+
+  if (!rows.length) {
+    return { rows: [], columns: headers, error: 'Header found, but no valid data rows below it.' };
+  }
+
+  // normalize time to start at 0
+  const t0 = rows[0].time;
+  if (t0 !== 0) for (const r of rows) r.time = +(r.time - t0).toFixed(3);
+
+  return { rows, columns: headers, channelMap, missing };
+
+  function findCol(headers, needles) {
+    const lc = headers.map(h => h.toLowerCase());
+    // prefer exact-substring longest match
+    for (const n of needles) {
+      for (let i = 0; i < lc.length; i++) if (lc[i].includes(n)) return i;
+    }
+    return -1;
+  }
+  function num(s) {
+    if (s == null) return NaN;
+    const v = parseFloat(String(s).replace(/[^\d\.\-eE]/g, ''));
+    return isNaN(v) ? NaN : v;
+  }
+}
+
+/* ---------------------------------------------------------
+   Anomaly detection
+   - Boost drop: value falls > dropPsi within windowMs while previously positive
+   - Timing pull: timing drops > pullDeg within windowMs from rolling baseline
+   --------------------------------------------------------- */
+function detectAnomalies(rows) {
+  if (rows.length < 4) return { boostDrops: [], timingPulls: [] };
+  // estimate sample period
+  const dt = rows.length > 1 ? (rows[1].time - rows[0].time) : 0.05;
+  const windowMs = 300;
+  const windowSamples = Math.max(2, Math.round((windowMs / 1000) / dt));
+
+  const boostDrops = [];
+  const timingPulls = [];
+
+  // Boost: look for any 300ms window where boost falls by >=5 psi AND starting value >= 8 psi AND TPS stays > 50 (unexpected)
+  for (let i = 0; i < rows.length - windowSamples; i++) {
+    const a = rows[i], b = rows[i + windowSamples];
+    if (a.boost >= 8 && (a.boost - b.boost) >= 5 && a.tps > 50 && b.tps > 50) {
+      // extend while still dropping
+      let end = i + windowSamples;
+      while (end < rows.length - 1 && rows[end+1].boost < rows[end].boost + 0.5 && rows[end+1].tps > 50) end++;
+      boostDrops.push({ start: a.time, end: rows[end].time, startVal: a.boost, endVal: rows[end].boost });
+      i = end;
+    }
+  }
+
+  // Timing pull: rolling baseline (prev 500ms max), if current drops > 3 deg below baseline while boost > 5
+  const baseSamples = Math.max(3, Math.round(0.5 / dt));
+  let inPull = false;
+  let pullStart = null;
+  let pullMin = null;
+  for (let i = baseSamples; i < rows.length; i++) {
+    let base = -Infinity;
+    for (let j = i - baseSamples; j < i; j++) if (rows[j].timing > base) base = rows[j].timing;
+    const r = rows[i];
+    const drop = base - r.timing;
+    const pulling = drop >= 3 && r.boost > 5;
+    if (pulling && !inPull) {
+      inPull = true;
+      pullStart = rows[i-1].time;
+      pullMin = r.timing;
+    } else if (pulling && inPull) {
+      if (r.timing < pullMin) pullMin = r.timing;
+    } else if (!pulling && inPull) {
+      timingPulls.push({ start: pullStart, end: r.time, minTiming: pullMin });
+      inPull = false;
+      pullStart = null;
+      pullMin = null;
+    }
+  }
+  if (inPull && pullStart != null) {
+    timingPulls.push({ start: pullStart, end: rows[rows.length-1].time, minTiming: pullMin });
+  }
+
+  return { boostDrops, timingPulls };
+}
+
+/* ---------------------------------------------------------
+   Stats
+   --------------------------------------------------------- */
+function computeStats(rows, anomalies) {
+  if (!rows.length) return null;
+  let peakBoost = -Infinity, peakBoostT = 0;
+  let peakRPM = 0;
+  let sumAfr = 0, sumAfrCount = 0;
+  let maxPull = 0; // biggest negative delta from rolling baseline during boost
+  let wotTime = 0;
+  const dt = rows.length > 1 ? (rows[1].time - rows[0].time) : 0.05;
+
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (r.boost > peakBoost) { peakBoost = r.boost; peakBoostT = r.time; }
+    if (r.rpm > peakRPM) peakRPM = r.rpm;
+    // WOT AFR average (only sample during boost > 5)
+    if (r.boost > 5 && r.tps > 80) {
+      sumAfr += r.afr;
+      sumAfrCount++;
+      wotTime += dt;
+    }
+  }
+  // max timing pull magnitude across detected pulls
+  for (const p of anomalies.timingPulls) {
+    // find baseline right before start
+    const startIdx = rows.findIndex(r => r.time >= p.start);
+    if (startIdx > 5) {
+      let base = -Infinity;
+      for (let j = Math.max(0, startIdx - 10); j < startIdx; j++) if (rows[j].timing > base) base = rows[j].timing;
+      const mag = base - p.minTiming;
+      if (mag > maxPull) maxPull = mag;
+    }
+  }
+
+  return {
+    peakBoost: peakBoost,
+    peakBoostT: peakBoostT,
+    peakRPM,
+    avgAfr: sumAfrCount ? (sumAfr / sumAfrCount) : null,
+    maxTimingPull: maxPull,
+    duration: rows[rows.length - 1].time - rows[0].time,
+    wotTime,
+    samples: rows.length
+  };
+}
+
+/* ---------------------------------------------------------
+   Chart component — single channel, SVG, synced via props
+   --------------------------------------------------------- */
+function Chart({ rows, channel, color, label, unit, yDomain, height, anomalyZones, cursorX, cursorTime, onHover, onLeave, onCursorPin, showAxis }) {
+  const ref = useRef(null);
+  const [w, setW] = useState(1200);
+  useEffect(() => {
+    if (!ref.current) return;
+    const ro = new ResizeObserver(entries => {
+      for (const e of entries) setW(e.contentRect.width);
+    });
+    ro.observe(ref.current);
+    return () => ro.disconnect();
+  }, []);
+
+  const PAD_L = 56, PAD_R = 16, PAD_T = 10, PAD_B = showAxis ? 22 : 6;
+  const plotW = Math.max(10, w - PAD_L - PAD_R);
+  const plotH = height - PAD_T - PAD_B;
+
+  const [tMin, tMax] = useMemo(() => rows.length ? [rows[0].time, rows[rows.length-1].time] : [0,1], [rows]);
+  const [yMin, yMax] = yDomain;
+
+  const xScale = useCallback(t => PAD_L + (t - tMin) / (tMax - tMin) * plotW, [tMin, tMax, plotW]);
+  const yScale = useCallback(v => PAD_T + (1 - (v - yMin) / (yMax - yMin)) * plotH, [yMin, yMax, plotH]);
+
+  const path = useMemo(() => {
+    if (!rows.length) return '';
+    let d = '';
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const v = r[channel];
+      if (isNaN(v)) continue;
+      const x = xScale(r.time), y = yScale(v);
+      d += (i === 0 ? 'M' : 'L') + x.toFixed(1) + ' ' + y.toFixed(1);
+    }
+    return d;
+  }, [rows, channel, xScale, yScale]);
+
+  // area path under line for fill
+  const areaPath = useMemo(() => {
+    if (!rows.length) return '';
+    let d = 'M' + xScale(rows[0].time).toFixed(1) + ' ' + (PAD_T + plotH);
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const v = r[channel];
+      if (isNaN(v)) continue;
+      d += 'L' + xScale(r.time).toFixed(1) + ' ' + yScale(v).toFixed(1);
+    }
+    d += 'L' + xScale(rows[rows.length-1].time).toFixed(1) + ' ' + (PAD_T + plotH) + 'Z';
+    return d;
+  }, [rows, channel, xScale, yScale, plotH]);
+
+  // Y axis ticks
+  const yTicks = useMemo(() => {
+    const ticks = 4;
+    const arr = [];
+    for (let i = 0; i <= ticks; i++) {
+      const v = yMin + (yMax - yMin) * (i / ticks);
+      arr.push(v);
+    }
+    return arr;
+  }, [yMin, yMax]);
+
+  const xTicks = useMemo(() => {
+    const ticks = 6;
+    const arr = [];
+    for (let i = 0; i <= ticks; i++) arr.push(tMin + (tMax - tMin) * (i / ticks));
+    return arr;
+  }, [tMin, tMax]);
+
+  const handleMove = (e) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    if (px < PAD_L || px > PAD_L + plotW) { onLeave && onLeave(); return; }
+    const t = tMin + (px - PAD_L) / plotW * (tMax - tMin);
+    onHover && onHover(t, px);
+  };
+
+  // current value at cursor
+  const cursorVal = useMemo(() => {
+    if (cursorTime == null || !rows.length) return null;
+    const idx = Math.min(rows.length - 1, Math.max(0, Math.round((cursorTime - tMin) / (tMax - tMin) * (rows.length - 1))));
+    return rows[idx] ? rows[idx][channel] : null;
+  }, [cursorTime, rows, channel, tMin, tMax]);
+
+  return (
+    <div ref={ref} style={{ position: 'relative', width: '100%', background: '#0d0d0d', borderTop: '1px solid var(--line)', borderBottom: showAxis ? '1px solid var(--line)' : 'none' }}>
+      {/* Channel label column */}
+      <div style={{
+        position: 'absolute', left: 0, top: 0, bottom: 0, width: PAD_L,
+        display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'flex-start',
+        padding: '8px 10px', pointerEvents: 'none', zIndex: 2
+      }}>
+        <div style={{ fontSize: 9, letterSpacing: '0.12em', color: 'var(--text-faint)', fontWeight: 600 }}>{label}</div>
+        <div className="mono" style={{ fontSize: 10, color: 'var(--text-faint)', marginTop: 2 }}>{unit}</div>
+      </div>
+
+      <svg
+        width={w} height={height}
+        onMouseMove={handleMove}
+        onMouseLeave={onLeave}
+        onClick={(e) => { if (onCursorPin) { const rect = e.currentTarget.getBoundingClientRect(); const px = e.clientX - rect.left; if (px >= PAD_L && px <= PAD_L + plotW) onCursorPin(tMin + (px - PAD_L) / plotW * (tMax - tMin)); } }}
+        style={{ display: 'block', cursor: 'crosshair' }}
+      >
+        {/* bg */}
+        <rect x={PAD_L} y={PAD_T} width={plotW} height={plotH} fill="#0a0a0a" />
+
+        {/* anomaly zones */}
+        {(anomalyZones || []).map((z, i) => (
+          <g key={i}>
+            <rect
+              x={xScale(z.start)}
+              y={PAD_T}
+              width={Math.max(2, xScale(z.end) - xScale(z.start))}
+              height={plotH}
+              fill={z.kind === 'timing' ? 'rgba(204,0,0,0.14)' : 'rgba(204,0,0,0.14)'}
+              stroke="rgba(204,0,0,0.5)"
+              strokeWidth="1"
+              strokeDasharray="2 3"
+            />
+          </g>
+        ))}
+
+        {/* y grid */}
+        {yTicks.map((v, i) => {
+          const y = yScale(v);
+          return (
+            <g key={i}>
+              <line x1={PAD_L} x2={PAD_L + plotW} y1={y} y2={y} stroke="var(--grid)" strokeWidth="1" shapeRendering="crispEdges" />
+              <text x={PAD_L - 6} y={y + 3} textAnchor="end" fontSize="9" fill="var(--text-faint)" fontFamily="JetBrains Mono" style={{ fontVariantNumeric: 'tabular-nums' }}>
+                {formatTick(v, channel)}
+              </text>
+            </g>
+          );
+        })}
+
+        {/* x grid */}
+        {xTicks.map((v, i) => {
+          const x = xScale(v);
+          return (
+            <line key={i} x1={x} x2={x} y1={PAD_T} y2={PAD_T + plotH} stroke="var(--grid)" strokeWidth="1" shapeRendering="crispEdges" />
+          );
+        })}
+
+        {/* zero line for boost */}
+        {channel === 'boost' && yMin < 0 && yMax > 0 && (
+          <line x1={PAD_L} x2={PAD_L + plotW} y1={yScale(0)} y2={yScale(0)} stroke="rgba(255,255,255,0.25)" strokeWidth="1" strokeDasharray="2 2" />
+        )}
+        {/* stoich line for AFR */}
+        {channel === 'afr' && (
+          <line x1={PAD_L} x2={PAD_L + plotW} y1={yScale(14.7)} y2={yScale(14.7)} stroke="rgba(255,255,255,0.2)" strokeWidth="1" strokeDasharray="2 2" />
+        )}
+
+        {/* area fill */}
+        <path d={areaPath} fill={color} opacity="0.08" />
+
+        {/* line */}
+        <path d={path} fill="none" stroke={color} strokeWidth="1.25" strokeLinejoin="round" strokeLinecap="round" />
+
+        {/* cursor */}
+        {cursorX != null && cursorX >= PAD_L && cursorX <= PAD_L + plotW && (
+          <g>
+            <line x1={cursorX} x2={cursorX} y1={PAD_T} y2={PAD_T + plotH} stroke="var(--red)" strokeWidth="1" shapeRendering="crispEdges" />
+            {cursorVal != null && !isNaN(cursorVal) && (
+              <g>
+                <circle cx={cursorX} cy={yScale(cursorVal)} r="3.5" fill={color} stroke="#0a0a0a" strokeWidth="1.5" />
+              </g>
+            )}
+          </g>
+        )}
+
+        {/* x-axis labels */}
+        {showAxis && xTicks.map((v, i) => {
+          const x = xScale(v);
+          return (
+            <text key={i} x={x} y={height - 6} textAnchor="middle" fontSize="9" fill="var(--text-faint)" fontFamily="JetBrains Mono" style={{ fontVariantNumeric: 'tabular-nums' }}>
+              {v.toFixed(1)}s
+            </text>
+          );
+        })}
+
+        {/* border frame */}
+        <rect x={PAD_L} y={PAD_T} width={plotW} height={plotH} fill="none" stroke="var(--line-2)" strokeWidth="1" shapeRendering="crispEdges" />
+      </svg>
+
+      {/* Right-side readout of current cursor value */}
+      {cursorVal != null && !isNaN(cursorVal) && (
+        <div className="mono" style={{
+          position: 'absolute',
+          right: 18,
+          top: 8,
+          fontSize: 11,
+          color: color,
+          background: 'rgba(0,0,0,0.6)',
+          padding: '2px 6px',
+          border: '1px solid ' + color + '44',
+          letterSpacing: '0.04em',
+          pointerEvents: 'none'
+        }}>
+          {formatVal(cursorVal, channel)}
+        </div>
+      )}
+    </div>
+  );
+
+  function formatTick(v, ch) {
+    if (ch === 'tps') return Math.round(v) + '%';
+    if (ch === 'boost') return v.toFixed(0);
+    if (ch === 'afr') return v.toFixed(1);
+    if (ch === 'timing') return v.toFixed(0) + '°';
+    return v.toFixed(1);
+  }
+  function formatVal(v, ch) {
+    if (ch === 'tps') return v.toFixed(1) + '%';
+    if (ch === 'boost') return (v >= 0 ? '+' : '') + v.toFixed(2) + ' psi';
+    if (ch === 'afr') return v.toFixed(2);
+    if (ch === 'timing') return v.toFixed(1) + '°';
+    return v.toFixed(2);
+  }
+}
+
+/* ---------------------------------------------------------
+   Stat card
+   --------------------------------------------------------- */
+function StatCard({ label, value, unit, sub, accent, warn }) {
+  return (
+    <div style={{
+      background: 'linear-gradient(180deg, #131313 0%, #0e0e0e 100%)',
+      border: '1px solid var(--line)',
+      padding: '12px 14px',
+      position: 'relative',
+      minWidth: 0
+    }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+        <div style={{ width: 6, height: 6, background: accent || 'var(--text-faint)', borderRadius: 1 }} />
+        <div style={{ fontSize: 9, letterSpacing: '0.14em', color: 'var(--text-dim)', fontWeight: 600, textTransform: 'uppercase' }}>
+          {label}
+        </div>
+      </div>
+      <div className="mono" style={{ display: 'flex', alignItems: 'baseline', gap: 4, color: warn ? 'var(--red-bright)' : 'var(--text)' }}>
+        <span style={{ fontSize: 26, fontWeight: 500, letterSpacing: '-0.02em' }}>{value}</span>
+        <span style={{ fontSize: 11, color: 'var(--text-dim)' }}>{unit}</span>
+      </div>
+      {sub && <div className="mono" style={{ fontSize: 10, color: 'var(--text-faint)', marginTop: 4 }}>{sub}</div>}
+      {/* corner accent */}
+      <div style={{ position: 'absolute', top: 0, right: 0, width: 14, height: 1, background: accent || 'transparent' }} />
+      <div style={{ position: 'absolute', top: 0, right: 0, width: 1, height: 14, background: accent || 'transparent' }} />
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------
+   Dropzone
+   --------------------------------------------------------- */
+function Dropzone({ onFile, fileName, rowCount, onReset, onLoadSample }) {
+  const [dragOver, setDragOver] = useState(false);
+  const inputRef = useRef(null);
+
+  return (
+    <div
+      onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        const f = e.dataTransfer.files[0];
+        if (f) onFile(f);
+      }}
+      style={{
+        border: '1px dashed ' + (dragOver ? 'var(--red)' : 'var(--line-2)'),
+        background: dragOver ? 'rgba(204,0,0,0.06)' : '#0d0d0d',
+        padding: '10px 14px',
+        display: 'flex',
+        alignItems: 'center',
+        gap: 14,
+        transition: 'all 0.12s ease'
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{
+          width: 28, height: 28, border: '1px solid ' + (dragOver ? 'var(--red)' : 'var(--line-2)'),
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+          color: dragOver ? 'var(--red)' : 'var(--text-dim)'
+        }}>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+            <path d="M12 3v12m0 0l-4-4m4 4l4-4M3 17v3a1 1 0 001 1h16a1 1 0 001-1v-3" />
+          </svg>
+        </div>
+        <div>
+          <div style={{ fontSize: 10, letterSpacing: '0.14em', color: 'var(--text-dim)', fontWeight: 600 }}>
+            DATALOG SOURCE
+          </div>
+          <div className="mono" style={{ fontSize: 12, color: 'var(--text)', marginTop: 2 }}>
+            {fileName ? fileName : 'drag .csv here — or paste / browse'}
+          </div>
+        </div>
+      </div>
+
+      <div style={{ flex: 1 }} />
+
+      {rowCount > 0 && (
+        <div className="mono" style={{ fontSize: 10, color: 'var(--text-faint)', textAlign: 'right' }}>
+          <div>{rowCount.toLocaleString()} samples</div>
+          <div>LOADED OK</div>
+        </div>
+      )}
+
+      <input
+        ref={inputRef}
+        type="file"
+        accept=".csv,text/csv"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const input = e.target;
+          const f = input.files && input.files[0];
+          if (!f) return;
+          // hand file to parent FIRST; reset input value AFTER so the File ref
+          // stays valid (clearing .value can detach the blob in some browsers)
+          onFile(f);
+          // defer reset to next tick so the File reference isn't invalidated mid-read
+          setTimeout(() => { try { input.value = ''; } catch(_) {} }, 0);
+        }}
+      />
+      <IndustrialBtn onClick={() => inputRef.current?.click()}>BROWSE</IndustrialBtn>
+      {fileName && <IndustrialBtn onClick={onReset} tone="ghost">CLEAR</IndustrialBtn>}
+    </div>
+  );
+}
+
+function IndustrialBtn({ children, onClick, tone }) {
+  const [hover, setHover] = useState(false);
+  const base = {
+    fontFamily: "'JetBrains Mono', monospace",
+    fontSize: 10,
+    letterSpacing: '0.14em',
+    fontWeight: 600,
+    padding: '6px 12px',
+    background: tone === 'ghost' ? 'transparent' : (hover ? 'var(--red)' : '#1a1a1a'),
+    color: tone === 'ghost' ? 'var(--text-dim)' : (hover ? '#fff' : 'var(--text)'),
+    border: '1px solid ' + (tone === 'ghost' ? 'var(--line-2)' : (hover ? 'var(--red)' : 'var(--line-2)')),
+    cursor: 'pointer',
+    transition: 'all 0.08s ease',
+    textTransform: 'uppercase'
+  };
+  return (
+    <button
+      onClick={onClick}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+      style={base}
+    >{children}</button>
+  );
+}
+
+/* ---------------------------------------------------------
+   Paste modal — simple inline paste area
+   --------------------------------------------------------- */
+function PasteBar({ onPaste, open, setOpen }) {
+  const [text, setText] = useState('');
+  if (!open) return null;
+  return (
+    <div style={{
+      background: '#0d0d0d',
+      border: '1px solid var(--line)',
+      padding: 10,
+      marginTop: 8
+    }}>
+      <div style={{ fontSize: 9, letterSpacing: '0.14em', color: 'var(--text-dim)', fontWeight: 600, marginBottom: 6 }}>
+        PASTE CSV
+      </div>
+      <textarea
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        placeholder="Time (sec),RPM,Boost Pressure (psi),AFR,Ignition Timing (deg),Accel Pedal Pos (%),Gear..."
+        className="mono"
+        style={{
+          width: '100%', minHeight: 100, background: '#060606', color: 'var(--text)',
+          border: '1px solid var(--line-2)', padding: 8, fontSize: 11, resize: 'vertical',
+          fontFamily: "'JetBrains Mono', monospace"
+        }}
+      />
+      <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+        <IndustrialBtn onClick={() => { onPaste(text); setText(''); setOpen(false); }}>PARSE</IndustrialBtn>
+        <IndustrialBtn onClick={() => setOpen(false)} tone="ghost">CANCEL</IndustrialBtn>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------
+   Top bar
+   --------------------------------------------------------- */
+function TopBar({ onPasteOpen, pasteOpen }) {
+  return (
+    <div style={{
+      display: 'flex', alignItems: 'center', gap: 12,
+      padding: '8px 0 12px',
+      borderBottom: '1px solid var(--line)',
+      marginBottom: 12
+    }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{ width: 24, height: 24, background: 'var(--red)', position: 'relative' }}>
+          <div style={{ position: 'absolute', inset: 2, background: '#0a0a0a' }} />
+          <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--red)', fontSize: 11, fontWeight: 700, fontFamily: "'JetBrains Mono', monospace" }}>A</div>
+        </div>
+        <div>
+          <div style={{ fontSize: 13, fontWeight: 600, letterSpacing: '0.04em' }}>
+            ACCESSPORT <span style={{ color: 'var(--red)' }}>/</span> DATALOG VIEWER
+          </div>
+          <div className="mono" style={{ fontSize: 9, color: 'var(--text-faint)', letterSpacing: '0.12em' }}>
+            CSV TELEMETRY · TIME-SERIES ANALYSIS
+          </div>
+        </div>
+      </div>
+      <div style={{ flex: 1 }} />
+      <div className="mono" style={{ fontSize: 10, color: 'var(--text-faint)', display: 'flex', gap: 14, alignItems: 'center' }}>
+        <LiveStatus />
+      </div>
+      <IndustrialBtn onClick={onPasteOpen} tone={pasteOpen ? undefined : 'ghost'}>PASTE CSV</IndustrialBtn>
+    </div>
+  );
+}
+
+function LiveStatus() {
+  const [t, setT] = useState(new Date());
+  useEffect(() => { const id = setInterval(() => setT(new Date()), 1000); return () => clearInterval(id); }, []);
+  return (
+    <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+      <span style={{ width: 6, height: 6, background: 'var(--red)', borderRadius: '50%', animation: 'pulse 1.5s infinite' }} />
+      <span>SESSION · {t.toLocaleTimeString([], { hour12: false })}</span>
+      <style>{`@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }`}</style>
+    </span>
+  );
+}
+
+/* ---------------------------------------------------------
+   Readout strip — shows all channel values at cursor
+   --------------------------------------------------------- */
+function ReadoutStrip({ row, time, duration }) {
+  const items = [
+    { label: 'T', color: 'var(--text-dim)', val: time != null ? time.toFixed(3) + 's' : '——' },
+    { label: 'RPM', color: 'var(--text-dim)', val: row ? Math.round(row.rpm).toLocaleString() : '——' },
+    { label: 'BOOST', color: 'var(--red)', val: row ? (row.boost >= 0 ? '+' : '') + row.boost.toFixed(2) + ' psi' : '——' },
+    { label: 'AFR', color: 'var(--amber)', val: row ? row.afr.toFixed(2) : '——' },
+    { label: 'TIMING', color: 'var(--cyan)', val: row ? row.timing.toFixed(1) + '°' : '——' },
+    { label: 'TPS', color: '#fff', val: row ? row.tps.toFixed(1) + '%' : '——' },
+    { label: 'GEAR', color: 'var(--text-dim)', val: row ? String(row.gear) : '——' }
+  ];
+  return (
+    <div style={{
+      display: 'grid',
+      gridTemplateColumns: 'repeat(7, 1fr)',
+      gap: 0,
+      background: '#0d0d0d',
+      border: '1px solid var(--line)',
+      borderBottom: 'none'
+    }}>
+      {items.map((it, i) => (
+        <div key={i} style={{
+          padding: '8px 12px',
+          borderRight: i < items.length - 1 ? '1px solid var(--line)' : 'none',
+          display: 'flex', flexDirection: 'column', gap: 2
+        }}>
+          <div style={{ fontSize: 9, letterSpacing: '0.14em', color: 'var(--text-faint)', fontWeight: 600 }}>{it.label}</div>
+          <div className="mono" style={{ fontSize: 14, color: it.color, fontWeight: 500 }}>{it.val}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------
+   Main app
+   --------------------------------------------------------- */
+function App() {
+  const [rows, setRows] = useState(() => generateSample());
+  const [fileName, setFileName] = useState('sample_pull_mk75_20hz.csv');
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [error, setError] = useState(null);
+  const [cursorTime, setCursorTime] = useState(null);
+  const [cursorX, setCursorX] = useState(null);
+  const [pinned, setPinned] = useState(false);
+
+  const anomalies = useMemo(() => detectAnomalies(rows), [rows]);
+  const stats = useMemo(() => computeStats(rows, anomalies), [rows, anomalies]);
+
+  const tMin = rows.length ? rows[0].time : 0;
+  const tMax = rows.length ? rows[rows.length - 1].time : 1;
+
+  const hoverRow = useMemo(() => {
+    if (cursorTime == null || !rows.length) return null;
+    const idx = Math.min(rows.length - 1, Math.max(0, Math.round((cursorTime - tMin) / (tMax - tMin) * (rows.length - 1))));
+    return rows[idx];
+  }, [cursorTime, rows, tMin, tMax]);
+
+  const handleHover = useCallback((t, px) => {
+    if (pinned) return;
+    setCursorTime(t);
+    setCursorX(px);
+  }, [pinned]);
+
+  const handleLeave = useCallback(() => {
+    if (pinned) return;
+    setCursorTime(null);
+    setCursorX(null);
+  }, [pinned]);
+
+  const handlePin = useCallback((t) => {
+    setPinned(p => {
+      if (p) { setCursorTime(null); setCursorX(null); return false; }
+      return true;
+    });
+  }, []);
+
+  const loadCSV = (text, name) => {
+    try {
+      const parsed = parseCSV(text);
+      if (parsed.error) { setError(parsed.error); return; }
+      if (!parsed.rows.length) { setError('No valid data rows found in file.'); return; }
+      setRows(parsed.rows);
+      setFileName(name || 'pasted.csv');
+      const miss = parsed.missing || [];
+      setError(miss.length ? 'Loaded, but these channels were not found in the CSV: ' + miss.join(', ').toUpperCase() : null);
+      setCursorTime(null); setCursorX(null); setPinned(false);
+    } catch (e) {
+      setError('Parse failed: ' + (e && e.message ? e.message : e));
+    }
+  };
+
+  const handleFile = (file) => {
+    if (!file) { setError('No file received.'); return; }
+    if (file.size === 0) { setError('File is empty.'); return; }
+
+    // Prefer Blob.text() (Promise-based, more robust than FileReader across browsers / sandboxed iframes)
+    const readPromise = (typeof file.text === 'function')
+      ? file.text()
+      : new Promise((resolve, reject) => {
+          const r = new FileReader();
+          r.onload = () => resolve(r.result);
+          r.onerror = () => reject(r.error || new Error('FileReader failed'));
+          r.readAsText(file);
+        });
+
+    readPromise
+      .then(txt => loadCSV(txt, file.name))
+      .catch(err => {
+        // Fallback: try arrayBuffer -> TextDecoder, dodges some transient permission errors
+        const ab = (typeof file.arrayBuffer === 'function') ? file.arrayBuffer() : Promise.reject(err);
+        ab.then(buf => {
+          try { loadCSV(new TextDecoder('utf-8').decode(buf), file.name); }
+          catch (e2) { setError('Could not decode file: ' + (e2.message || e2)); }
+        }).catch(err2 => {
+          setError('File read error: ' + (err2 && err2.message ? err2.message : err2) + '  ·  Try re-opening from a local copy (not OneDrive/Dropbox placeholder), or use PASTE CSV.');
+        });
+      });
+  };
+
+  const loadSample = () => {
+    const sample = generateSample();
+    setRows(sample);
+    setFileName('sample_pull_mk75_20hz.csv');
+    setError(null);
+    setCursorTime(null); setCursorX(null); setPinned(false);
+  };
+
+  const handleReset = () => {
+    setRows([]);
+    setFileName(null);
+    setCursorTime(null); setCursorX(null); setPinned(false);
+  };
+
+  // Domains — stable across load
+  const domains = useMemo(() => {
+    if (!rows.length) return { boost: [-15, 30], afr: [10, 20], timing: [0, 30], tps: [0, 100] };
+    let bMin = 0, bMax = 0, aMin = 20, aMax = 10, tMin_ = 40, tMax_ = -10;
+    for (const r of rows) {
+      if (r.boost < bMin) bMin = r.boost;
+      if (r.boost > bMax) bMax = r.boost;
+      if (r.afr < aMin) aMin = r.afr;
+      if (r.afr > aMax) aMax = r.afr;
+      if (r.timing < tMin_) tMin_ = r.timing;
+      if (r.timing > tMax_) tMax_ = r.timing;
+    }
+    return {
+      boost: [Math.floor(bMin - 2), Math.ceil(bMax + 2)],
+      afr: [Math.floor(aMin - 0.5), Math.ceil(aMax + 0.5)],
+      timing: [Math.floor(tMin_ - 2), Math.ceil(tMax_ + 2)],
+      tps: [0, 100]
+    };
+  }, [rows]);
+
+  // Anomaly zones per channel
+  const boostZones = useMemo(() => anomalies.boostDrops.map(d => ({ ...d, kind: 'boost' })), [anomalies]);
+  const timingZones = useMemo(() => anomalies.timingPulls.map(d => ({ ...d, kind: 'timing' })), [anomalies]);
+
+  const CHART_H = 140;
+
+  return (
+    <>
+      <TopBar onPasteOpen={() => setPasteOpen(p => !p)} pasteOpen={pasteOpen} />
+
+      <Dropzone
+        onFile={handleFile}
+        fileName={fileName}
+        rowCount={rows.length}
+        onReset={handleReset}
+        onLoadSample={loadSample}
+      />
+
+      <PasteBar
+        open={pasteOpen}
+        setOpen={setPasteOpen}
+        onPaste={(t) => loadCSV(t, 'pasted.csv')}
+      />
+
+      {error && (
+        <div className="mono" style={{
+          marginTop: 10, padding: 10, background: 'rgba(204,0,0,0.08)',
+          border: '1px solid var(--red)', color: 'var(--red-bright)', fontSize: 11
+        }}>
+          ERR · {error}
+        </div>
+      )}
+
+      {/* Stat cards */}
+      <div style={{
+        display: 'grid',
+        gridTemplateColumns: 'repeat(6, 1fr)',
+        gap: 1,
+        background: 'var(--line)',
+        marginTop: 12,
+        border: '1px solid var(--line)'
+      }}>
+        <StatCard
+          label="Peak Boost"
+          value={stats ? stats.peakBoost.toFixed(1) : '——'}
+          unit="psi"
+          sub={stats ? '@ ' + stats.peakBoostT.toFixed(2) + 's' : null}
+          accent="var(--red)"
+        />
+        <StatCard
+          label="Avg AFR (WOT)"
+          value={stats && stats.avgAfr != null ? stats.avgAfr.toFixed(2) : '——'}
+          unit=""
+          sub={stats && stats.avgAfr != null ? (stats.avgAfr < 11.0 ? 'RICH' : stats.avgAfr > 12.5 ? 'LEAN' : 'NOMINAL') : null}
+          accent="var(--amber)"
+          warn={stats && stats.avgAfr != null && (stats.avgAfr < 10.8 || stats.avgAfr > 12.8)}
+        />
+        <StatCard
+          label="Max Timing Pull"
+          value={stats ? stats.maxTimingPull.toFixed(1) : '——'}
+          unit="°"
+          sub={stats ? (stats.maxTimingPull > 4 ? 'KNOCK EVENT' : stats.maxTimingPull > 0 ? 'MINOR' : 'CLEAN') : null}
+          accent={stats && stats.maxTimingPull > 4 ? 'var(--red)' : 'var(--cyan)'}
+          warn={stats && stats.maxTimingPull > 4}
+        />
+        <StatCard
+          label="Peak RPM"
+          value={stats ? stats.peakRPM.toLocaleString() : '——'}
+          unit="rpm"
+          accent="#fff"
+        />
+        <StatCard
+          label="WOT Time"
+          value={stats ? stats.wotTime.toFixed(1) : '——'}
+          unit="s"
+          sub={stats ? 'full-throttle under boost' : null}
+          accent="var(--text-dim)"
+        />
+        <StatCard
+          label="Run Duration"
+          value={stats ? stats.duration.toFixed(2) : '——'}
+          unit="s"
+          sub={stats ? stats.samples.toLocaleString() + ' samples' : null}
+          accent="var(--text-dim)"
+        />
+      </div>
+
+      {/* Readout strip */}
+      <div style={{ marginTop: 12 }}>
+        <ReadoutStrip row={hoverRow} time={cursorTime} duration={stats?.duration} />
+      </div>
+
+      {/* Charts container */}
+      <div style={{
+        border: '1px solid var(--line)',
+        background: '#0a0a0a',
+        position: 'relative'
+      }}>
+        {/* Top meta row inside chart block */}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 14px', borderBottom: '1px solid var(--line)' }}>
+          <div className="mono" style={{ fontSize: 10, color: 'var(--text-dim)', letterSpacing: '0.12em' }}>
+            TIME-SERIES · 4-CH STACK · X-SYNC
+          </div>
+          <div style={{ display: 'flex', gap: 14, alignItems: 'center' }}>
+            <LegendDot color="var(--red)" label="BOOST" />
+            <LegendDot color="var(--amber)" label="AFR" />
+            <LegendDot color="var(--cyan)" label="TIMING" />
+            <LegendDot color="#fff" label="THROTTLE" />
+            <div style={{ width: 1, height: 12, background: 'var(--line-2)' }} />
+            <div className="mono" style={{ fontSize: 10, color: 'var(--text-faint)' }}>
+              {pinned ? <span style={{ color: 'var(--red)' }}>● PINNED · click to unpin</span> : 'click to pin cursor'}
+            </div>
+          </div>
+        </div>
+
+        {rows.length > 0 ? (
+          <>
+            <Chart
+              rows={rows}
+              channel="boost"
+              color="#cc0000"
+              label="BOOST"
+              unit="psi"
+              yDomain={domains.boost}
+              height={CHART_H}
+              anomalyZones={boostZones}
+              cursorX={cursorX}
+              cursorTime={cursorTime}
+              onHover={handleHover}
+              onLeave={handleLeave}
+              onCursorPin={handlePin}
+              showAxis={false}
+            />
+            <Chart
+              rows={rows}
+              channel="afr"
+              color="#f0a800"
+              label="AFR"
+              unit="λ·14.7"
+              yDomain={domains.afr}
+              height={CHART_H}
+              cursorX={cursorX}
+              cursorTime={cursorTime}
+              onHover={handleHover}
+              onLeave={handleLeave}
+              onCursorPin={handlePin}
+              showAxis={false}
+            />
+            <Chart
+              rows={rows}
+              channel="timing"
+              color="#22d3ee"
+              label="TIMING"
+              unit="deg BTDC"
+              yDomain={domains.timing}
+              height={CHART_H}
+              anomalyZones={timingZones}
+              cursorX={cursorX}
+              cursorTime={cursorTime}
+              onHover={handleHover}
+              onLeave={handleLeave}
+              onCursorPin={handlePin}
+              showAxis={false}
+            />
+            <Chart
+              rows={rows}
+              channel="tps"
+              color="#ffffff"
+              label="THROTTLE"
+              unit="% pedal"
+              yDomain={domains.tps}
+              height={CHART_H + 18}
+              cursorX={cursorX}
+              cursorTime={cursorTime}
+              onHover={handleHover}
+              onLeave={handleLeave}
+              onCursorPin={handlePin}
+              showAxis={true}
+            />
+          </>
+        ) : (
+          <div className="mono" style={{
+            padding: 60, textAlign: 'center', color: 'var(--text-faint)', fontSize: 12
+          }}>
+            NO DATA LOADED · drop a CSV or click SAMPLE
+          </div>
+        )}
+      </div>
+
+      {/* Event log */}
+      {rows.length > 0 && (anomalies.boostDrops.length > 0 || anomalies.timingPulls.length > 0) && (
+        <div style={{ marginTop: 12, border: '1px solid var(--line)', background: '#0d0d0d' }}>
+          <div style={{ padding: '8px 14px', borderBottom: '1px solid var(--line)', display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ width: 6, height: 6, background: 'var(--red)', animation: 'pulse 1.5s infinite' }} />
+            <div className="mono" style={{ fontSize: 10, color: 'var(--text-dim)', letterSpacing: '0.14em', fontWeight: 600 }}>
+              EVENT LOG · {anomalies.boostDrops.length + anomalies.timingPulls.length} FLAGGED
+            </div>
+          </div>
+          <div className="mono" style={{ fontSize: 11 }}>
+            {anomalies.timingPulls.map((p, i) => (
+              <EventRow key={'t'+i}
+                kind="TIMING PULL"
+                color="var(--cyan)"
+                time={p.start.toFixed(2)}
+                dur={(p.end - p.start).toFixed(2)}
+                detail={'min ' + p.minTiming.toFixed(1) + '° BTDC'}
+                severity={p.minTiming < 5 ? 'HIGH' : 'MED'}
+              />
+            ))}
+            {anomalies.boostDrops.map((b, i) => (
+              <EventRow key={'b'+i}
+                kind="BOOST DROP"
+                color="var(--red)"
+                time={b.start.toFixed(2)}
+                dur={(b.end - b.start).toFixed(2)}
+                detail={b.startVal.toFixed(1) + ' → ' + b.endVal.toFixed(1) + ' psi'}
+                severity={(b.startVal - b.endVal) > 15 ? 'SHIFT' : 'HIGH'}
+              />
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Footer bit - just mono meta */}
+      <div style={{ marginTop: 12, display: 'flex', justifyContent: 'space-between', fontSize: 9, letterSpacing: '0.14em', color: 'var(--text-faint)' }} className="mono">
+        <span>CH: BOOST · AFR · IGN · TPS</span>
+        <span>SR: {rows.length > 1 ? (1 / (rows[1].time - rows[0].time)).toFixed(0) : '——'} Hz</span>
+        <span>BUF: {rows.length.toLocaleString()} samples</span>
+      </div>
+    </>
+  );
+}
+
+function LegendDot({ color, label }) {
+  return (
+    <span className="mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 10, color: 'var(--text-dim)', letterSpacing: '0.1em' }}>
+      <span style={{ width: 8, height: 2, background: color, display: 'inline-block' }} />
+      {label}
+    </span>
+  );
+}
+
+function EventRow({ kind, color, time, dur, detail, severity }) {
+  const sevColor = severity === 'HIGH' ? 'var(--red-bright)' : severity === 'SHIFT' ? 'var(--text-dim)' : 'var(--amber)';
+  return (
+    <div style={{
+      display: 'grid',
+      gridTemplateColumns: '80px 120px 1fr 1fr 60px',
+      gap: 12,
+      padding: '6px 14px',
+      borderBottom: '1px solid var(--line)',
+      alignItems: 'center'
+    }}>
+      <span style={{ color: 'var(--text-faint)' }}>T+{time}s</span>
+      <span style={{ color, letterSpacing: '0.08em', fontWeight: 600 }}>
+        <span style={{ display: 'inline-block', width: 6, height: 6, background: color, marginRight: 6 }} />
+        {kind}
+      </span>
+      <span style={{ color: 'var(--text)' }}>{detail}</span>
+      <span style={{ color: 'var(--text-dim)' }}>Δt {dur}s</span>
+      <span style={{ color: sevColor, textAlign: 'right', fontWeight: 600 }}>{severity}</span>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('app')).render(<App />);
+</script>
+
+</body>
+</html>
